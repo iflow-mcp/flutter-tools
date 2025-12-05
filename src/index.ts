@@ -8,7 +8,7 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
-import { spawn } from 'node-pty';
+import { spawn } from 'child_process';
 import which from 'which';
 
 interface FlutterToolsServer {
@@ -71,9 +71,7 @@ class FlutterTools {
     if (!this.state.flutterProcess) {
       const flutterPath = await this.findFlutterSdk();
       this.state.flutterProcess = spawn(flutterPath, ['daemon'], {
-        name: 'xterm-color',
-        cols: 80,
-        rows: 30,
+        stdio: 'pipe'
       });
     }
   }
@@ -182,24 +180,24 @@ class FlutterTools {
   }
 
   private async getDiagnostics(filePath: string): Promise<any[]> {
-    return new Promise((resolve, reject) => {
-      const flutterPath = this.findFlutterSdk();
-      const process = spawn(String(flutterPath), ['analyze', filePath, '--json'], {
-        name: 'xterm-color',
-        cols: 80,
-        rows: 30,
+    return new Promise(async (resolve, reject) => {
+      const flutterPath = await this.findFlutterSdk();
+      const process = spawn(flutterPath, ['analyze', filePath, '--json'], {
+        stdio: 'pipe'
       });
 
       let output = '';
-      const dataHandler = process.onData((data: string) => {
-        output += data;
+      
+      process.stdout?.on('data', (data: Buffer) => {
+        output += data.toString();
+      });
+
+      process.stderr?.on('data', (data: Buffer) => {
+        output += data.toString();
       });
 
       const cleanup = () => {
         process.kill();
-        if (dataHandler) {
-          dataHandler.dispose();
-        }
       };
 
       const timeout = setTimeout(() => {
@@ -207,50 +205,43 @@ class FlutterTools {
         reject(new Error('Timeout waiting for diagnostics'));
       }, 30000);
 
-      const interval = setInterval(() => {
+      process.on('close', (code) => {
+        clearTimeout(timeout);
         try {
           const diagnostics = JSON.parse(output);
-          clearTimeout(timeout);
-          clearInterval(interval);
-          cleanup();
           resolve(diagnostics);
         } catch {
-          // Keep waiting for complete output
+          resolve([{ message: output || 'No output from flutter analyze' }]);
         }
-      }, 100);
+      });
     });
   }
 
   private async applyFixes(filePath: string): Promise<string> {
-    if (!this.state.flutterProcess) {
-      throw new Error('Flutter process not initialized');
-    }
-
-    return new Promise<string>((resolve, reject) => {
-      let output = '';
-      const process = this.state.flutterProcess;
-
-      if (!process) {
-        reject(new Error('Flutter process not available'));
-        return;
-      }
-
-      process.write(`dart fix --apply ${filePath}\r`);
-
-      const dataHandler = process.onData((data: string) => {
-        output += data;
-        if (output.includes('Applied')) {
-          dataHandler.dispose();
-          resolve(output.trim());
-        }
+    return new Promise(async (resolve, reject) => {
+      const process = spawn('dart', ['fix', '--apply', filePath], {
+        stdio: 'pipe'
       });
 
-      setTimeout(() => {
-        if (dataHandler) {
-          dataHandler.dispose();
-        }
+      let output = '';
+      
+      process.stdout?.on('data', (data: Buffer) => {
+        output += data.toString();
+      });
+
+      process.stderr?.on('data', (data: Buffer) => {
+        output += data.toString();
+      });
+
+      const timeout = setTimeout(() => {
+        process.kill();
         reject(new Error('Timeout waiting for dart fix to complete'));
       }, 30000);
+
+      process.on('close', (code) => {
+        clearTimeout(timeout);
+        resolve(output.trim() || `Dart fix completed with exit code ${code}`);
+      });
     });
   }
 
